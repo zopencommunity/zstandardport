@@ -1,0 +1,56 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index d707859..0587187 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -35,8 +35,11 @@ Documentation = "https://python-zstandard.readthedocs.io/en/latest/"
+ 
+ [build-system]
+ requires = [
+-    "cffi~=1.17; platform_python_implementation != 'PyPy' and python_version < '3.14'",
+-    "cffi>=2.0.0b; platform_python_implementation != 'PyPy' and python_version >= '3.14'",
++    # cffi is deliberately absent. It cannot be built on z/OS -- its sdist
++    # needs libffi headers the platform does not have -- and pip's build
++    # isolation cannot see the copy the interpreter ships, so leaving it here
++    # fails the build before any of zstandard is compiled. The cffi backend is
++    # skipped on this platform anyway (see setup.py), so nothing needs it.
+     "packaging",
+     "setuptools>=77.0.0",
+ ]
+diff --git a/setup.py b/setup.py
+index 5bc5558..4434d40 100755
+--- a/setup.py
++++ b/setup.py
+@@ -95,6 +95,17 @@ if sys.version_info[0:2] < (3, 14) and sysconfig.get_config_var(
+     )
+     CFFI_BACKEND = False
+ 
++# The cffi backend cannot be built on z/OS. make_cffi preprocesses a generated
++# header that it writes with tempfile.mkstemp, and an untagged file is read as
++# EBCDIC by the compiler, which fails to open it at all:
++#
++#   fatal error: cannot open file '/tmp/tmpXXXXXXXX.h': EDC5122I Input/output error.
++#
++# Nothing is lost by skipping it. backend_c is tried first on CPython and cffi
++# is the PyPy fallback, so this platform uses the C extension either way.
++if sys.platform == "zos":
++    CFFI_BACKEND = False
++
+ if "--legacy" in sys.argv:
+     SUPPORT_LEGACY = True
+     sys.argv.remove("--legacy")
+diff --git a/setup_zstd.py b/setup_zstd.py
+index cc53d2f..2a78f1f 100644
+--- a/setup_zstd.py
++++ b/setup_zstd.py
+@@ -66,7 +66,10 @@ def get_c_extension(
+     if hasattr(compiler, "initialize"):
+         compiler.initialize()
+ 
+-    if compiler.compiler_type == "unix":
++    # z/OS reports its compiler type as "zos". Everything this function does
++    # with a unix compiler applies unchanged; without this the build stops at
++    # "unhandled compiler type: zos" before compiling anything.
++    if compiler.compiler_type in ("unix", "zos"):
+         compiler_type = "unix"
+     elif compiler.compiler_type == "msvc":
+         compiler_type = "msvc"

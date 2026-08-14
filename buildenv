@@ -1,0 +1,224 @@
+# bump: zstandard-version /ZSTANDARD_VERSION="(.*)"/ https://github.com/indygreg/python-zstandard.git|semver:*
+ZSTANDARD_VERSION="0.25.0"
+
+###
+### Build control file for the zstandard port
+###
+### zstandard is Python bindings for the Zstandard compression library. It
+### vendors its own libzstd, which is what upstream builds by default and what
+### this port keeps: the bundled copy is the version zstandard is tested
+### against, and its own documentation warns that a system library has to match
+### what it expects. zopen's zstd port is therefore not a dependency here --
+### the two are independent, the way cryptography carries its own OpenSSL.
+###
+### Two patches are needed; see patches/README.md.
+###
+
+export ZOPEN_PROJECT_NAME="zstandard"
+export ZOPEN_BUILD_LINE="STABLE"
+export ZOPEN_CATEGORIES="development library compression"
+
+export ZOPEN_STABLE_URL="https://github.com/indygreg/python-zstandard.git"
+export ZOPEN_STABLE_TAG="${ZSTANDARD_VERSION}"
+export ZOPEN_DEV_URL="https://github.com/indygreg/python-zstandard.git"
+
+# The vendored libzstd is plain C with no external dependencies, so nothing
+# beyond a Python and a compiler is required.
+export ZOPEN_STABLE_DEPS="check_python"
+export ZOPEN_DEV_DEPS="check_python"
+export ZOPEN_RUNTIME_DEPS="check_python"
+
+export ZOPEN_BUILD_SYSTEM="Python"
+
+zopen_get_version() {
+  echo "${ZSTANDARD_VERSION}"
+}
+
+# Called once per interpreter, with that interpreter's environment active and
+# its freshly built wheel installed.
+zopen_python_test() {
+  ZSTANDARD_EXPECTED_VERSION="${ZSTANDARD_VERSION}" python - <<'PYEOF'
+import os
+import sys
+import sysconfig
+
+# Exercise the installed wheel, not the source tree. zopen-build runs this with
+# the working directory set to the build directory, and python reads the script
+# from stdin, which puts that directory on sys.path ahead of site-packages as
+# an absolute path -- so "import zstandard" would find the sources, which have
+# no compiled extension.
+#
+# realpath on both sides: /tmp is a symlink to /$SYSNAME/tmp here, so a path
+# spelled /tmp/... and a working directory of /S0W1/tmp/... are the same
+# directory and abspath compares them as different.
+_here = os.path.realpath(os.getcwd())
+sys.path = [p for p in sys.path
+            if p not in ("", ".") and os.path.realpath(p) != _here]
+
+failures = 0
+total = 0
+
+
+def check(label, fn):
+    global failures, total
+    total += 1
+    try:
+        if fn():
+            print("PASS:", label)
+        else:
+            print("FAIL:", label, file=sys.stderr)
+            failures += 1
+    except Exception as exc:
+        print("FAIL:", label, "-", exc, file=sys.stderr)
+        failures += 1
+
+
+try:
+    import zstandard
+except ImportError as exc:
+    # Report rather than crash, so zopen_check_results sees a count instead of
+    # an empty log.
+    print("FAIL: import zstandard -", exc, file=sys.stderr)
+    print("zstandard FAILED to import on Python %s" % sys.version.split()[0])
+    sys.exit(1)
+
+check("imported from the installed wheel, not the source tree",
+      lambda: os.path.realpath(zstandard.__file__).startswith(
+          os.path.realpath(sysconfig.get_paths()["purelib"])))
+
+check("version is the one this port builds",
+      lambda: zstandard.__version__ == os.environ["ZSTANDARD_EXPECTED_VERSION"])
+
+# The port builds the C backend and disables cffi, so this is not a preference
+# but a statement about what was built. If the extension failed to load,
+# zstandard silently falls back to cffi -- and with cffi absent the import
+# above would have failed instead, so this pins down which of the two is here.
+check("the C backend is in use",
+      lambda: zstandard.backend == "cext")
+
+# Round trip through the compressor. bytes(range(256)) is deliberate: every
+# byte value has to survive, which is where an EBCDIC conversion applied to
+# what should be binary would show up.
+blob = bytes(range(256)) * 40
+check("round trip preserves every byte value",
+      lambda: zstandard.ZstdDecompressor().decompress(
+          zstandard.ZstdCompressor().compress(blob)) == blob)
+
+check("compression actually compresses",
+      lambda: len(zstandard.ZstdCompressor().compress(b"\x61" * 10000)) < 200)
+
+
+def frame_header():
+    # The Zstandard frame magic is 0xFD2FB528, little-endian on the wire. A
+    # byte-order mistake in the vendored library would show here first, since
+    # this is a big-endian platform.
+    out = zstandard.ZstdCompressor().compress(b"\x00\x01\x02")
+    return out[:4] == b"\x28\xb5\x2f\xfd"
+
+
+check("frame magic is written little-endian", frame_header)
+
+check("compression levels are honoured",
+      lambda: len(zstandard.ZstdCompressor(level=19).compress(blob))
+      <= len(zstandard.ZstdCompressor(level=1).compress(blob)))
+
+
+def streaming():
+    import io
+    buf = io.BytesIO()
+    with zstandard.ZstdCompressor().stream_writer(buf, closefd=False) as w:
+        w.write(blob)
+    buf.seek(0)
+    with zstandard.ZstdDecompressor().stream_reader(buf) as r:
+        return r.read() == blob
+
+
+check("streaming writer and reader", streaming)
+
+
+def dictionary():
+    samples = [bytes([i % 251]) * 64 for i in range(64)]
+    d = zstandard.train_dictionary(4096, samples)
+    c = zstandard.ZstdCompressor(dict_data=d)
+    return zstandard.ZstdDecompressor(dict_data=d).decompress(
+        c.compress(samples[0])) == samples[0]
+
+
+check("trained dictionary round trip", dictionary)
+
+
+def checksum_detects_corruption():
+    # write_checksum is off by default, and without it a flipped byte in the
+    # middle of a frame decompresses to different data with no error at all --
+    # that is the format behaving as specified, not a fault. So enable the
+    # checksum and verify the machinery that is supposed to catch this does.
+    good = zstandard.ZstdCompressor(write_checksum=True).compress(blob)
+    bad = bytearray(good)
+    bad[len(bad) // 2] ^= 0xFF
+    try:
+        zstandard.ZstdDecompressor().decompress(bytes(bad))
+    except zstandard.ZstdError:
+        return True
+    return False
+
+
+check("checksum detects a corrupted frame", checksum_detects_corruption)
+
+
+def no_checksum_is_not_detection():
+    # Pins the default down, so nobody later "fixes" the check above by
+    # dropping write_checksum and quietly weakens it.
+    good = zstandard.ZstdCompressor().compress(blob)
+    bad = bytearray(good)
+    bad[len(bad) // 2] ^= 0xFF
+    try:
+        return zstandard.ZstdDecompressor().decompress(bytes(bad)) != blob
+    except zstandard.ZstdError:
+        return True
+
+
+check("corruption without a checksum does not silently return the original",
+      no_checksum_is_not_detection)
+
+check("vendored libzstd reports a version",
+      lambda: isinstance(zstandard.ZSTD_VERSION, tuple)
+      and len(zstandard.ZSTD_VERSION) == 3)
+
+print()
+print("zstandard %s on Python %s (libzstd %s, backend %s)  --  %d passed, %d failed" % (
+    zstandard.__version__, sys.version.split()[0],
+    ".".join(str(n) for n in zstandard.ZSTD_VERSION), zstandard.backend,
+    total - failures, failures))
+sys.exit(1 if failures else 0)
+PYEOF
+}
+
+zopen_check_results() {
+  dir="$1"; pfx="$2"; chk="${dir}/${pfx}_check.log"
+  # No "|| echo 0": grep -c prints 0 when nothing matches and also exits 1, so
+  # the fallback appends a second zero and the arithmetic dies with FSUM9224
+  # "bad number" -- on clean runs specifically.
+  passed=$(grep -c "^PASS:" "${chk}" 2>/dev/null)
+  failed=$(grep -c "^FAIL:" "${chk}" 2>/dev/null)
+  passed=${passed:-0}
+  failed=${failed:-0}
+  total=$((passed + failed))
+
+  # An interpreter that printed nothing did not pass, it never ran.
+  interpreters=$(grep -c "^zstandard .* on Python" "${chk}" 2>/dev/null)
+  interpreters=${interpreters:-0}
+  expected=$(echo "${ZOPEN_PYTHON_VERSIONS:-3.12 3.13 3.14}" | wc -w | tr -d ' ')
+  if [ "${interpreters}" -lt "${expected}" ]; then
+    silent=$((expected - interpreters))
+    failed=$((failed + silent))
+    total=$((total + silent))
+  fi
+
+  echo "actualFailures:${failed}"
+  echo "totalTests:${total}"
+  echo "expectedFailures:0"
+}
+
+zopen_append_to_validate_install() {
+  echo "python3 -c \"import zstandard; print('zstandard', zstandard.__version__)\""
+}
