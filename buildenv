@@ -1,5 +1,5 @@
 # bump: zstandard-version /ZSTANDARD_VERSION="(.*)"/ https://github.com/indygreg/python-zstandard.git|semver:*
-ZSTANDARD_VERSION="0.25.0"
+ZSTANDARD_VERSION="0.26.0"
 
 ###
 ### Build control file for the zstandard port
